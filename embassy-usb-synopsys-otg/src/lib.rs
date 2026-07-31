@@ -1041,6 +1041,64 @@ impl<'d> embassy_usb_driver::Bus for Bus<'d> {
             if ints.usbrst() {
                 trace!("reset");
 
+                // A bus reset can arrive with IN transfers still armed
+                // (e.g. the host reset mid-exchange, or an application
+                // dropped a `write` future on timeout). EPENA is
+                // application-set and core-cleared, and the plain
+                // register writes in `configure_endpoints` cannot clear
+                // it, so a stale armed endpoint survives the reset and
+                // starves every later `write` ("wait for prev" never
+                // sees `!epena`). Run the application-initiated disable
+                // sequence for any armed IN endpoint before
+                // reconfiguring. Bounded waits: the PHY clock is
+                // running (we are handling a bus reset), but a hostile
+                // disconnect race must not hang the IRQ handler.
+                // EP0 is excluded: hosts issue multiple bus resets
+                // during enumeration with control transfers in flight
+                // between them, and disturbing the control endpoint or
+                // its buffer state here breaks enumeration itself.
+                let ep_count = self.instance.state.endpoint_count();
+                for i in 1..ep_count {
+                    if regs.diepctl(i).read().epena() {
+                        regs.diepctl(i).modify(|w| w.set_snak(true));
+                        let mut spins = 0u32;
+                        while !regs.diepint(i).read().inepne() {
+                            spins += 1;
+                            if spins > 100_000 {
+                                break;
+                            }
+                        }
+                        regs.diepctl(i).modify(|w| {
+                            w.set_snak(true);
+                            w.set_epdis(true);
+                        });
+                        spins = 0;
+                        while !regs.diepint(i).read().epdisd() {
+                            spins += 1;
+                            if spins > 100_000 {
+                                break;
+                            }
+                        }
+                        regs.diepint(i).write(|w| w.set_epdisd(true));
+                    }
+                }
+
+                // The software OUT buffers are not cleared by the FIFO
+                // flush in `init_fifo`: a packet received before the
+                // reset but not yet consumed by `read` would be served
+                // to the post-reset session (desynchronizing any
+                // framing above), and while it occupies the buffer the
+                // RX path discards fresh packets. Drop stale packets
+                // and wake any pending readers so they observe the
+                // reset.
+                for i in 1..ep_count {
+                    self.instance.state.ep_states[i]
+                        .out_size
+                        .store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+                    self.instance.state.ep_states[i].out_waker.wake();
+                    self.instance.state.ep_states[i].in_waker.wake();
+                }
+
                 self.init_fifo();
                 self.configure_endpoints();
 
