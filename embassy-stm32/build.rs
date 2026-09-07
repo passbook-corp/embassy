@@ -1878,8 +1878,13 @@ fn main() {
     // ========
     // Generate DMA IRQs.
 
+    // Corp fork: DMA1 CH1/CH2 are driven by an external (non-embassy) HAL
+    // that owns their completion vectors — do not emit embassy handlers for
+    // those two IRQs; the consumer's `DMA1_CHANNEL1`/`DMA1_CHANNEL2`
+    // definitions fill the vector table.
     let dma_irqs: TokenStream = dma_irqs
         .iter()
+        .filter(|(irq, _)| !matches!(**irq, "DMA1_CHANNEL1" | "DMA1_CHANNEL2"))
         .map(|(irq, channels)| {
             let irq = format_ident!("{}", irq);
 
